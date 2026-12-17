@@ -1,11 +1,12 @@
 # PC Screen Helper
 
-Mostre ao Claude a tela do seu jogo no SteamOS e receba dicas, inclusive no modo jogo. Ele também acompanha FPS, temperaturas e memória do PC.
+Mostre ao Claude a tela do seu jogo, no SteamOS ou no Windows, e receba dicas. Ele também acompanha FPS, temperaturas, memória e discos, e avisa quando um limite é atingido.
 
-**[Baixar a versão mais recente](https://github.com/ecarvalh/pc-screen-helper/releases/latest/download/pc-screen-helper.zip)**
-
-Instalação, uso, privacidade e atualizações estão no [LEIA-ME](LEIA-ME.md).
+| Sistema | Baixar | Instruções |
+|---|---|---|
+| SteamOS | [pc-screen-helper.zip](https://github.com/ecarvalh/pc-screen-helper/releases/latest/download/pc-screen-helper.zip) | [LEIA-ME](LEIA-ME.md) |
+| Windows 10 e 11 | [pc-screen-helper-windows.zip](https://github.com/ecarvalh/pc-screen-helper/releases/latest/download/pc-screen-helper-windows.zip) | [LEIA-ME do Windows](windows/LEIA-ME.md) |
 
 ## Publicar uma versão
 
-Altere o número em `VERSAO` e envie para a `main`. O GitHub gera o pacote, e os PCs instalados recebem a versão nova em até um dia.
+Altere o número em `VERSAO` e envie para a `main`. O GitHub testa em Windows, gera os pacotes e publica. Os PCs instalados recebem a versão nova em até um dia.
