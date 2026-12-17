@@ -24,13 +24,20 @@ A medição de consumo começa sozinha na primeira vez que o Claude usa o servi�
 
 - Durante o jogo: "olha a tela, o que eu faço agora?"
 - Desempenho: "como está meu PC?" ou "por que o jogo está travando?"
+- Alertas: "me avise se a CPU passar de 85 graus"
 - No final: "terminei de jogar"
 
 ## Desempenho do PC
 
-O Claude consulta FPS e quadro mais lento, temperatura e uso de CPU e GPU, consumo em watts, memória RAM e de vídeo, ventoinhas, espaço em disco e bateria. Com uma sessão aberta, o serviço mede a cada 15 segundos e mostra média, mínimo e máximo no final.
+O Claude consulta FPS e quadro mais lento, temperatura e uso de CPU e GPU, consumo em watts, memória RAM e de vídeo, ventoinhas, espaço em disco e bateria. Com uma sessão aberta ou limites ativos, o serviço mede a cada 15 segundos e mostra média, mínimo e máximo no final.
 
 O FPS só é medido no modo jogo. Sensores que o seu PC não oferece aparecem como "não disponível".
+
+## Alertas de limite
+
+Peça ao Claude para definir limites de temperatura da CPU e da GPU, uso de memória ou FPS mínimo. Ao passar do limite por cerca de 30 segundos, o PC toca três bipes, inclusive no modo jogo, e repete a cada 5 minutos se continuar. No modo desktop aparece também uma notificação.
+
+O Claude conta o que aconteceu na próxima vez que usar o serviço. Ele não consegue iniciar uma mensagem sozinho. Os limites continuam valendo até você pedir para remover. O alerta é um aviso, não uma proteção: ele não desliga nem desacelera o PC.
 
 ## O que o resumo de consumo mostra
 
@@ -47,7 +54,7 @@ A contagem zera quando uma sessão começa ou termina, após 6 horas sem prints 
 ## Segurança e privacidade
 
 - Cada instalação gera a própria chave. Não a compartilhe nem publique: quem tem a URL e a chave consegue ver sua tela.
-- O serviço tira prints e lê os sensores de desempenho, o nome do jogo aberto e o espaço em disco. Ele não controla o PC nem lê seus documentos.
+- O serviço tira prints e lê os sensores de desempenho, o nome do jogo aberto e o espaço em disco. Os limites de alerta são a única configuração que ele altera. Ele não controla o PC nem lê seus documentos.
 - Os prints vão para a sua conversa no Claude. O servidor não guarda cópias.
 - O serviço liga junto com o PC. Desligue quando não for usar.
 - Em jogos online, confira se as regras permitem ajuda externa.

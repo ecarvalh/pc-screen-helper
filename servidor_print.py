@@ -19,6 +19,7 @@ import sys
 import tempfile
 import threading
 import time
+import wave
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORTA = int(os.environ.get("PRINT_PORTA", "8765"))
@@ -44,7 +45,7 @@ INSTRUCOES = (
     "iniciar_sessao antes de qualquer print, sem esperar a pessoa pedir. Depois, tire um "
     "print por pedido. Quando ela terminar de jogar ou perguntar o consumo, chame "
     "encerrar_sessao e informe o uso e o desempenho do PC. Para temperatura, FPS, memoria "
-    "ou travamentos, use ver_desempenho. Se ela disser que nao quer a medicao, nao a faca."
+    "ou travamentos, use ver_desempenho; para avisos de limite, definir_limites. Se ela disser que nao quer a medicao, nao a faca."
 )
 
 INICIO = (
@@ -90,6 +91,28 @@ FERRAMENTAS = [
                        "lentidao, travamento ou aquecimento. Leva cerca de 3 segundos.",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
         "annotations": {"title": "Ver desempenho do PC", "readOnlyHint": True},
+    },
+    {
+        "name": "definir_limites",
+        "description": "Define limites para o PC avisar com bipes quando forem atingidos. Envie so "
+                       "o que a pessoa pediu; os demais ficam como estao. 0 remove um limite. Sem "
+                       "argumentos, mostra os limites ativos. Os limites continuam valendo depois "
+                       "da conversa.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "cpu": {"type": "number", "description": "Temperatura maxima da CPU em C (40 a 110)"},
+                "gpu": {"type": "number", "description": "Temperatura maxima da GPU em C (40 a 110)"},
+                "gpu_ponto_quente": {"type": "number",
+                                     "description": "Ponto mais quente da GPU em C (40 a 120)"},
+                "ram": {"type": "number", "description": "Uso maximo da RAM em % (10 a 100)"},
+                "fps_minimo": {"type": "number", "description": "Avisa abaixo deste FPS (5 a 500)"},
+                "testar_som": {"type": "boolean", "description": "Toca o alerta agora no PC"},
+            },
+            "additionalProperties": False,
+        },
+        "annotations": {"title": "Definir limites e alertas", "readOnlyHint": False,
+                        "destructiveHint": False, "idempotentHint": True},
     },
     {
         "name": "encerrar_sessao",
@@ -423,16 +446,158 @@ def anotar(**valores):
                 historico[nome] = (soma + v, n + 1, min(menor, v), max(maior, v))
 
 
+# Limites: chave -> (rotulo, unidade, menor aceito, maior aceito, alerta quando passa de)
+LIMITES = {
+    "cpu": ("Temperatura da CPU", " C", 40, 110, True),
+    "gpu": ("Temperatura da GPU", " C", 40, 110, True),
+    "gpu_ponto_quente": ("Ponto mais quente da GPU", " C", 40, 120, True),
+    "ram": ("Uso da memoria RAM", "%", 10, 100, True),
+    "fps_minimo": ("FPS", "", 5, 500, False),
+}
+ARQ_LIMITES = os.environ.get("PSH_LIMITES") or os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "limites.json")
+REPETIR = 300       # segundos entre avisos enquanto continuar fora do limite
+CONFIRMACOES = 2    # medidas seguidas, para ignorar picos rapidos
+trava_limites = threading.Lock()
+limites, estado, avisos = {}, {}, []
+
+
+def numero_valido(chave, valor):
+    _, _, menor, maior, _ = LIMITES[chave]
+    return (isinstance(valor, (int, float)) and not isinstance(valor, bool)
+            and menor <= valor <= maior)
+
+
+def carregar_limites():
+    try:
+        with open(ARQ_LIMITES) as f:
+            lidos = json.load(f)
+        limites.update({k: v for k, v in lidos.items() if k in LIMITES and numero_valido(k, v)})
+    except (OSError, ValueError, AttributeError):
+        pass
+
+
+def tocar_alerta():
+    """Tres bipes pelo PipeWire, audiveis tambem no modo jogo."""
+    tocador = next((p for p in ("pw-play", "paplay", "aplay") if shutil.which(p)), None)
+    if not tocador:
+        return False
+    taxa = 44100
+    amostras = bytearray()
+    for _ in range(3):
+        n = int(taxa * 0.18)
+        for k in range(n):
+            borda = min(1, k / 400, (n - k) / 400)
+            amostras += struct.pack("<h", int(13000 * borda * math.sin(2 * math.pi * 880 * k / taxa)))
+        amostras += bytes(2 * int(taxa * 0.12))
+    with tempfile.TemporaryDirectory() as pasta:
+        arquivo = os.path.join(pasta, "alerta.wav")
+        with wave.open(arquivo, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(taxa)
+            w.writeframes(bytes(amostras))
+        try:
+            return rodar([tocador, arquivo]).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+
+def avisar(texto):
+    print(time.strftime("%H:%M:%S"), "alerta:", texto, flush=True)
+    tocar_alerta()
+    if not modo_jogo_ativo() and shutil.which("notify-send"):
+        try:
+            rodar(["notify-send", "-u", "critical", "PC Screen Helper", texto], ambiente_desktop())
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+
+def verificar_limites(medidas):
+    novos, agora = [], time.time()
+    with trava_limites:
+        for chave, limite in limites.items():
+            valor = medidas.get(chave)
+            if valor is None:
+                continue
+            rotulo, un, _, _, acima = LIMITES[chave]
+            e = estado.setdefault(chave, {"seguidas": 0, "aviso": 0})
+            if (valor >= limite) if acima else (valor < limite):
+                e["seguidas"] += 1
+                if e["seguidas"] >= CONFIRMACOES and agora - e["aviso"] >= REPETIR:
+                    e["aviso"] = agora
+                    texto = f"{rotulo} em {valor:.0f}{un} (limite {limite:g}{un})"
+                    novos.append(texto)
+                    avisos.append(time.strftime("%H:%M ") + texto)
+                    del avisos[:-10]
+            else:
+                e["seguidas"] = 0
+                # So rearma com folga, para nao avisar a cada oscilacao no limite.
+                if (valor <= limite - 3) if acima else (valor >= limite + 3):
+                    e["aviso"] = 0
+    if novos:
+        avisar("; ".join(novos))
+
+
+def texto_limites():
+    ativos = [f"{LIMITES[k][0]}: avisa {'a partir de' if LIMITES[k][4] else 'abaixo de'} "
+              f"{v:g}{LIMITES[k][1]}" for k, v in limites.items()]
+    return "Limites ativos:\n" + "\n".join(ativos) if ativos else "Nenhum limite ativo."
+
+
+def definir_limites(args):
+    testar = args.get("testar_som") is True
+    pedidos = {k: v for k, v in args.items() if k != "testar_som" and v is not None}
+    for chave, valor in pedidos.items():
+        if chave not in LIMITES:
+            raise ValueError(f"Limite desconhecido: {chave}")
+        if valor != 0 and not numero_valido(chave, valor):
+            raise ValueError(f"{chave} deve ficar entre {LIMITES[chave][2]} e {LIMITES[chave][3]}, "
+                             "ou 0 para remover")
+    with trava_limites:
+        for chave, valor in pedidos.items():
+            estado.pop(chave, None)
+            if valor == 0:
+                limites.pop(chave, None)
+            else:
+                limites[chave] = valor
+        texto = texto_limites()
+        if pedidos:
+            try:
+                with open(ARQ_LIMITES + ".novo", "w") as f:
+                    json.dump(limites, f)
+                os.replace(ARQ_LIMITES + ".novo", ARQ_LIMITES)
+            except OSError as e:
+                texto += f"\nAtencao: nao consegui salvar ({e}); valem so ate o servico reiniciar."
+    if testar:
+        texto += "\nSom de teste: " + ("tocado no PC." if tocar_alerta() else "nao foi possivel tocar.")
+    return texto + ("\n\nAo passar do limite por 2 medidas seguidas (cerca de 30 s), o PC toca tres "
+                    "bipes. O aviso tambem aparece aqui na proxima vez que o servico for usado; ele "
+                    "nao consegue mandar mensagem sozinho para a conversa.")
+
+
+def retirar_avisos():
+    with trava_limites:
+        pendentes = avisos[:]
+        avisos.clear()
+    return pendentes
+
+
 def acompanhar():
-    """Mede a cada 15 s, so com sessao aberta e usada nas ultimas 2 horas."""
+    """Mede a cada 15 s, com sessao em uso nas ultimas 2 horas ou com limites ativos."""
     while True:
         time.sleep(INTERVALO)
-        if not sessao["aberta"] or time.time() - sessao["ultimo"] > 7200:
+        em_sessao = sessao["aberta"] and time.time() - sessao["ultimo"] <= 7200
+        if not em_sessao and not limites:
             continue
         try:
-            gpu = ler_gpu()
-            anotar(cpu=temperatura_cpu(), gpu=gpu.get("temp"), ram=ler_memoria().get("usada"),
-                   fps=medir_fps(1)[1])
+            gpu, mem, cpu = ler_gpu(), ler_memoria(), temperatura_cpu()
+            fps = medir_fps(1)[1] if em_sessao or "fps_minimo" in limites else None
+            if em_sessao:
+                anotar(cpu=cpu, gpu=gpu.get("temp"), ram=mem.get("usada"), fps=fps)
+            verificar_limites({"cpu": cpu, "gpu": gpu.get("temp"),
+                               "gpu_ponto_quente": gpu.get("quente"), "fps_minimo": fps,
+                               "ram": 100 * mem["usada"] / mem["total"] if mem else None})
         except Exception as e:  # uma leitura ruim nao pode parar o acompanhamento
             print("falha ao acompanhar:", e, flush=True)
 
@@ -494,6 +659,8 @@ def ver_desempenho():
                       f"({ler(bateria + '/status') or 'estado desconhecido'})")
     with trava_sessao:
         acumulado = resumo_historico(historico)
+    if limites:
+        linhas.append("\n" + texto_limites())
     if acumulado:
         linhas.append("\nNesta sessao:\n" + acumulado)
     return "\n".join(linhas)
@@ -530,6 +697,37 @@ def capturar():
             return base64.b64encode(f.read()).decode(), tipo, largura, altura
 
 
+def chamar(params):
+    if params.get("name") == "iniciar_sessao":
+        return {"content": [{"type": "text", "text": iniciar_sessao()}]}
+    if params.get("name") == "ver_desempenho":
+        with trava_sessao:
+            if sessao["aberta"]:
+                sessao["ultimo"] = time.time()
+        return {"content": [{"type": "text", "text": ver_desempenho()}]}
+    if params.get("name") == "definir_limites":
+        try:
+            return {"content": [{"type": "text", "text": definir_limites(params.get("arguments") or {})}]}
+        except ValueError as e:
+            return {"content": [{"type": "text", "text": str(e)}], "isError": True}
+    if params.get("name") == "encerrar_sessao":
+        return {"content": [{"type": "text", "text": encerrar_sessao()}]}
+    if params.get("name") != "tirar_print":
+        raise ValueError("Ferramenta desconhecida")
+    try:
+        dados, tipo, largura, altura = capturar()
+        abriu = registrar_print(largura, altura)
+        print(time.strftime("%H:%M:%S"), "print enviado", flush=True)
+        conteudo = [{"type": "image", "data": dados, "mimeType": tipo}]
+        if abriu:
+            conteudo.append({"type": "text", "text": INICIO})
+        return {"content": conteudo}
+    except (RuntimeError, OSError, subprocess.SubprocessError) as e:
+        print(time.strftime("%H:%M:%S"), "falha:", e, flush=True)
+        return {"content": [{"type": "text", "text": f"Falha ao tirar print: {e}"}],
+                "isError": True}
+
+
 def responder(msg):
     metodo, params = msg.get("method"), msg.get("params") or {}
     if metodo == "initialize":
@@ -544,29 +742,12 @@ def responder(msg):
     if metodo == "tools/list":
         return {"tools": FERRAMENTAS}
     if metodo == "tools/call":
-        if params.get("name") == "iniciar_sessao":
-            return {"content": [{"type": "text", "text": iniciar_sessao()}]}
-        if params.get("name") == "ver_desempenho":
-            with trava_sessao:
-                if sessao["aberta"]:
-                    sessao["ultimo"] = time.time()
-            return {"content": [{"type": "text", "text": ver_desempenho()}]}
-        if params.get("name") == "encerrar_sessao":
-            return {"content": [{"type": "text", "text": encerrar_sessao()}]}
-        if params.get("name") != "tirar_print":
-            raise ValueError("Ferramenta desconhecida")
-        try:
-            dados, tipo, largura, altura = capturar()
-            abriu = registrar_print(largura, altura)
-            print(time.strftime("%H:%M:%S"), "print enviado", flush=True)
-            conteudo = [{"type": "image", "data": dados, "mimeType": tipo}]
-            if abriu:
-                conteudo.append({"type": "text", "text": INICIO})
-            return {"content": conteudo}
-        except (RuntimeError, OSError, subprocess.SubprocessError) as e:
-            print(time.strftime("%H:%M:%S"), "falha:", e, flush=True)
-            return {"content": [{"type": "text", "text": f"Falha ao tirar print: {e}"}],
-                    "isError": True}
+        resultado = chamar(params)
+        pendentes = retirar_avisos()
+        if pendentes:
+            resultado["content"].append({"type": "text", "text":
+                "Alertas de limite desde o ultimo uso (informe a pessoa):\n" + "\n".join(pendentes)})
+        return resultado
     raise LookupError("Metodo nao suportado")
 
 
@@ -619,5 +800,6 @@ class Servidor(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     if len(CHAVE) < 32:
         sys.exit("Defina PRINT_CHAVE com pelo menos 32 caracteres (use o print.sh).")
+    carregar_limites()
     threading.Thread(target=acompanhar, daemon=True).start()
     ThreadingHTTPServer(("127.0.0.1", PORTA), Servidor).serve_forever()
