@@ -1,13 +1,60 @@
-name: Publicar versao
+name: Testar e publicar
 on:
   push:
-    branches: [main]
-    paths: [VERSAO]
+    branches: [main, windows]
+  workflow_dispatch:
 permissions:
-  contents: write
+  contents: read
 jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Conferir estruturas do Windows
+        shell: cmd
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
+          cl /nologo tests\d3dkmt.c && d3dkmt.exe
+      - name: Instalar como uma pessoa faria
+        shell: powershell
+        run: |
+          mkdir pacote | Out-Null
+          Copy-Item windows\*, servidor_print.py, VERSAO, repo.txt pacote
+          powershell -ExecutionPolicy Bypass -File pacote\instalar.ps1 -SemTailscale
+          if ($LASTEXITCODE) { exit 1 }
+          powershell -ExecutionPolicy Bypass -File pacote\instalar.ps1 -SemTailscale
+          exit $LASTEXITCODE
+      - name: Testar
+        shell: cmd
+        run: |
+          "%LOCALAPPDATA%\PCScreenHelper\python\python.exe" -X utf8 tests\windows_teste.py
+      - name: Comandos e remocao
+        shell: powershell
+        run: |
+          $c = "$env:LOCALAPPDATA\PCScreenHelper\pc-screen-helper.cmd"
+          & $c autoupdate desligar; & $c autoupdate ligar; & $c desligar; & $c ligar
+          & $c status; if ($LASTEXITCODE) { exit 1 }
+          Get-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Run | Select-Object 'PC Screen Helper' | Format-List
+          & $c remover; Start-Sleep 8
+          if (Test-Path "$env:LOCALAPPDATA\PCScreenHelper") { throw 'sobrou a pasta' }
+      - name: Registro em caso de erro
+        if: failure()
+        shell: cmd
+        run: type "%LOCALAPPDATA%\PCScreenHelper\servidor.log"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: print-do-teste
+          path: print.jpg
+          if-no-files-found: ignore
+          retention-days: 3
   publicar:
+    needs: windows
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
       - name: Validar, empacotar e publicar
@@ -17,10 +64,12 @@ jobs:
           set -euo pipefail
           versao="$(tr -d '[:space:]' < VERSAO)"
           [[ "$versao" =~ ^[0-9]+(\.[0-9]+){1,2}$ ]]
+          if gh release view "v$versao" >/dev/null 2>&1; then echo "Versao $versao ja publicada."; exit 0; fi
           bash -n print.sh
           python3 -m py_compile servidor_print.py
-          mkdir -p saida/pc-screen-helper
+          mkdir -p saida/pc-screen-helper saida/pc-screen-helper-windows
           cp servidor_print.py print.sh VERSAO LEIA-ME.md repo.txt saida/pc-screen-helper/
-          (cd saida && zip -r ../pc-screen-helper.zip pc-screen-helper)
-          gh release create "v$versao" pc-screen-helper.zip VERSAO \
+          cp windows/* servidor_print.py VERSAO repo.txt saida/pc-screen-helper-windows/
+          (cd saida && zip -r ../pc-screen-helper.zip pc-screen-helper && zip -r ../pc-screen-helper-windows.zip pc-screen-helper-windows)
+          gh release create "v$versao" pc-screen-helper.zip pc-screen-helper-windows.zip VERSAO \
             --target "$GITHUB_SHA" --title "PC Screen Helper $versao" --generate-notes

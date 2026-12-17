@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PC Screen Helper. Servidor MCP minimo: print da tela, desempenho e resumo de uso (SteamOS, modo jogo e desktop).
+"""PC Screen Helper. Servidor MCP minimo: print da tela, desempenho e resumo de uso (SteamOS e Windows).
 
 Usa apenas a biblioteca padrao do Python. Escuta so em 127.0.0.1; o acesso
 externo passa pelo tunel e exige a chave no cabecalho Authorization.
@@ -30,7 +30,10 @@ VERSOES = ("2025-06-18", "2025-03-26", "2024-11-05")
 LIMITE_CORPO = 1_000_000
 trava = threading.Lock()
 
-PASTA_EXEC = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+WINDOWS = os.name == "nt"
+PASTA = os.path.dirname(os.path.abspath(__file__))
+PASTA_EXEC = (PASTA if WINDOWS else
+              os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
 MARCA = os.path.join(PASTA_EXEC, "print-da-tela.ativo")  # evita atualizar durante o jogo
 try:
     with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "VERSAO")) as _f:
@@ -216,7 +219,8 @@ def encerrar_sessao():
 
 
 def rodar(comando, ambiente=None):
-    return subprocess.run(comando, capture_output=True, text=True, timeout=25, env=ambiente)
+    return subprocess.run(comando, capture_output=True, text=True, timeout=25, env=ambiente,
+                          creationflags=0x08000000 if WINDOWS else 0)  # sem janela preta
 
 
 def png_completo(caminho):
@@ -266,7 +270,7 @@ INTERVALO = float(os.environ.get("PSH_INTERVALO", "15"))
 
 def ler(caminho):
     try:
-        with open(caminho, errors="replace") as f:
+        with open(caminho, encoding="utf-8", errors="replace") as f:
             return f.read().strip()
     except OSError:
         return None
@@ -372,10 +376,14 @@ def jogo_aberto():
     return None
 
 
+def pasta_steam():
+    return os.path.expanduser("~/.local/share/Steam")
+
+
 def bibliotecas():
     """Pastas steamapps de todas as bibliotecas da Steam (interna, cartao, outros discos)."""
-    raiz = os.path.expanduser("~/.local/share/Steam/steamapps")
-    pastas = [raiz] + [p + "/steamapps" for p in
+    raiz = pasta_steam() + "/steamapps"
+    pastas = [raiz] + [p.replace("\\\\", "\\") + "/steamapps" for p in
                        re.findall(r'"path"\s+"([^"]+)"', ler(raiz + "/libraryfolders.vdf") or "")]
     unicas = {}
     for p in pastas:
@@ -426,6 +434,12 @@ def atividade_discos(antes, depois, segundos):
             "espera_leitura": x["ms_leitura"] / x["leituras"] if x["leituras"] else None,
             "espera_escrita": x["ms_escrita"] / x["escritas"] if x["escritas"] else None}
     return saida
+
+
+def iniciar_amostra_discos():
+    """Comeca a medir agora; chamar o resultado devolve a atividade desde entao."""
+    antes, inicio = ler_discos(), time.monotonic()
+    return lambda: atividade_discos(antes, ler_discos(), time.monotonic() - inicio)
 
 
 def descrever_disco(nome):
@@ -506,6 +520,11 @@ def maior_arquivo(pasta):
     return escolhido, maior
 
 
+def abrir_sem_cache(arquivo):
+    f = os.open(arquivo, os.O_RDONLY | os.O_DIRECT)
+    return (lambda visao, pos: os.preadv(f, [visao], pos)), (lambda: os.close(f))
+
+
 def testar_leitura(pasta):
     """Le um arquivo que ja existe, sem cache e sem gravar nada: 3 s em ordem e 2 s aleatorio."""
     arquivo, tamanho = maior_arquivo(pasta)
@@ -514,7 +533,7 @@ def testar_leitura(pasta):
     bloco, pequeno = 2**20, 4096
     memoria = mmap.mmap(-1, bloco)  # O_DIRECT exige memoria alinhada
     try:
-        f = os.open(arquivo, os.O_RDONLY | os.O_DIRECT)
+        ler_em, fechar = abrir_sem_cache(arquivo)
     except OSError as e:
         return f"Teste de leitura: nao foi possivel neste disco ({e.strerror})."
     visao = memoryview(memoria)
@@ -523,18 +542,18 @@ def testar_leitura(pasta):
         while (gasto := time.monotonic() - inicio) < 3:
             if pos + bloco > tamanho:
                 pos = 0
-            lido += os.preadv(f, [visao], pos)
+            lido += ler_em(visao, pos)
             pos += bloco
         sequencial = lido / gasto / 1e6
         esperas, inicio = [], time.monotonic()
         while time.monotonic() - inicio < 2:
             um = time.monotonic()
-            os.preadv(f, [visao[:pequeno]], random.randrange(tamanho // pequeno) * pequeno)
+            ler_em(visao[:pequeno], random.randrange(tamanho // pequeno) * pequeno)
             esperas.append(time.monotonic() - um)
     except OSError as e:
         return f"Teste de leitura: falhou ({e.strerror}). Erros de leitura podem indicar defeito."
     finally:
-        os.close(f)
+        fechar()
         visao.release()
         memoria.close()
     esperas.sort()
@@ -557,10 +576,9 @@ def ver_armazenamento(args):
     segundos = args.get("segundos", 5)
     if isinstance(segundos, bool) or not isinstance(segundos, (int, float)) or not 1 <= segundos <= 20:
         raise ValueError("segundos deve ficar entre 1 e 20")
-    antes, cpu_antes, inicio = ler_discos(), tempos_cpu(), time.monotonic()
+    amostra, cpu_antes, inicio = iniciar_amostra_discos(), tempos_cpu(), time.monotonic()
     time.sleep(segundos)
-    depois, cpu_depois, gasto = ler_discos(), tempos_cpu(), time.monotonic() - inicio
-    atividade = atividade_discos(antes, depois, gasto)
+    atividade, cpu_depois, gasto = amostra(), tempos_cpu(), time.monotonic() - inicio
     appid = jogo_aberto()
     nome, pasta = achar_jogo(appid) if appid else (None, None)
     disco_jogo = disco_da_pasta(pasta) if pasta else None
@@ -810,6 +828,13 @@ def definir_limites(args):
                 os.replace(ARQ_LIMITES + ".novo", ARQ_LIMITES)
             except OSError as e:
                 texto += f"\nAtencao: nao consegui salvar ({e}); valem so ate o servico reiniciar."
+    gpu = ler_gpu() if {"gpu", "gpu_ponto_quente"} & pedidos.keys() else {}
+    leituras = {"cpu": temperatura_cpu() if "cpu" in pedidos else 0, "gpu": gpu.get("temp"),
+                "gpu_ponto_quente": gpu.get("quente")}
+    for chave, valor in pedidos.items():
+        if valor and chave in leituras and leituras[chave] is None:
+            texto += (f"\nAtencao: este PC nao informa {LIMITES[chave][0].lower()} agora, entao esse "
+                      "aviso nao vai tocar enquanto o sensor nao aparecer.")
     if testar:
         texto += "\nSom de teste: " + ("tocado no PC." if tocar_alerta() else "nao foi possivel tocar.")
     return texto + ("\n\nAo passar do limite por 2 medidas seguidas (cerca de 30 s), o PC toca tres "
@@ -826,19 +851,18 @@ def retirar_avisos():
 
 def acompanhar():
     """Mede a cada 15 s, com sessao em uso nas ultimas 2 horas ou com limites ativos."""
-    discos, quando = ler_discos(), time.monotonic()
+    amostra = iniciar_amostra_discos()
     while True:
         time.sleep(INTERVALO)
-        antes, discos = discos, ler_discos()
-        passou, quando = time.monotonic() - quando, time.monotonic()
         em_sessao = sessao["aberta"] and time.time() - sessao["ultimo"] <= 7200
         if not em_sessao and not limites:
             continue
         try:
+            ativos = amostra().values()
+            amostra = iniciar_amostra_discos()
             gpu, mem, cpu = ler_gpu(), ler_memoria(), temperatura_cpu()
             fps = medir_fps(1)[1] if em_sessao or "fps_minimo" in limites else None
             if em_sessao:
-                ativos = atividade_discos(antes, discos, passou).values()
                 anotar(cpu=cpu, gpu=gpu.get("temp"), ram=mem.get("usada"), fps=fps,
                        disco=max((a["ocupado"] for a in ativos), default=None),
                        leitura=max((a["leitura"] for a in ativos), default=None))
@@ -863,33 +887,55 @@ def resumo_historico(dados):
     return "\n".join(linhas)
 
 
+def motivo_sem_fps():
+    if not modo_jogo_ativo():
+        return "so e medido no modo jogo"
+    return "nao disponivel (nenhum jogo desenhando na tela agora)"
+
+
+def frequencia_cpu():
+    freqs = [f for c in glob.glob(SYS + "/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_cur_freq")
+             if (f := ler_num(c, 1e6))]
+    return max(freqs, default=None)
+
+
+def ler_ventoinhas():
+    return [r for e in glob.glob(SYS + "/class/hwmon/hwmon*/fan*_input") if (r := ler_num(e))]
+
+
+def ler_baterias():
+    return [(ler_num(b + "/capacity"), ler(b + "/status") or "estado desconhecido")
+            for b in glob.glob(SYS + "/class/power_supply/BAT*")]
+
+
+def dica_sensores():
+    return None
+
+
 def ver_desempenho():
-    antes, discos = tempos_cpu(), ler_discos()
+    antes, amostra = tempos_cpu(), iniciar_amostra_discos()
     inicio = time.monotonic()
     appid, fps, lento = medir_fps(2.5)
     time.sleep(max(0, 1 - (time.monotonic() - inicio)))
     total, parado = (b - a for a, b in zip(antes, tempos_cpu()))
-    atividade = atividade_discos(discos, ler_discos(), time.monotonic() - inicio)
+    atividade = amostra()
     cpu, gpu, mem = temperatura_cpu(), ler_gpu(), ler_memoria()
     anotar(cpu=cpu, gpu=gpu.get("temp"), ram=mem.get("usada"), fps=fps)
 
     def v(valor, formato):
         return formato.format(valor) if valor is not None else "nao disponivel"
 
-    freqs = [f for c in glob.glob(SYS + "/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_cur_freq")
-             if (f := ler_num(c, 1e6))]
     linhas = []
     if appid:
         linhas.append(f"Jogo: {achar_jogo(appid)[0] or 'sem nome na Steam'} (AppID {appid})")
     if fps:
-        linhas.append(f"FPS: {fps:.0f} em media nos ultimos 2,5 s; quadro mais lento {lento:.1f} ms")
-    elif not modo_jogo_ativo():
-        linhas.append("FPS: so e medido no modo jogo")
+        linhas.append(f"FPS: {fps:.0f} em media nos ultimos 2,5 s"
+                      + (f"; quadro mais lento {lento:.1f} ms" if lento else ""))
     else:
-        linhas.append("FPS: nao disponivel (nenhum jogo desenhando na tela agora)")
+        linhas.append("FPS: " + motivo_sem_fps())
     linhas.append(f"CPU: temperatura {v(cpu, '{:.0f} C')}, "
                   f"uso {v(100 * (1 - parado / total) if total > 0 else None, '{:.0f}%')}, "
-                  f"frequencia maxima agora {v(max(freqs, default=None), '{:.1f} GHz')}")
+                  f"frequencia maxima agora {v(frequencia_cpu(), '{:.1f} GHz')}")
     linhas.append(f"GPU: temperatura {v(gpu.get('temp'), '{:.0f} C')}, ponto mais quente "
                   f"{v(gpu.get('quente'), '{:.0f} C')}, uso {v(gpu.get('uso'), '{:.0f}%')}, "
                   f"consumo {v(gpu.get('watts'), '{:.0f} W')}, "
@@ -897,18 +943,20 @@ def ver_desempenho():
     linhas.append(f"Memoria de video: {v(gpu.get('vram'), '{:.1f}')} de "
                   f"{v(gpu.get('vram_total'), '{:.1f} GB')}")
     if mem:
-        linhas.append(f"Memoria RAM: {mem['usada']:.1f} de {mem['total']:.1f} GB; "
-                      f"swap {mem['swap']:.1f} de {mem['swap_total']:.1f} GB")
-    ventoinhas = [r for e in glob.glob(SYS + "/class/hwmon/hwmon*/fan*_input") if (r := ler_num(e))]
+        linhas.append(f"Memoria RAM: {mem['usada']:.1f} de {mem['total']:.1f} GB"
+                      + (f"; swap {mem['swap']:.1f} de {mem['swap_total']:.1f} GB" if "swap" in mem
+                         else ""))
+    ventoinhas = ler_ventoinhas()
     if ventoinhas:
         linhas.append("Ventoinhas: " + ", ".join(f"{r:.0f} rpm" for r in ventoinhas))
     disco = shutil.disk_usage(os.path.expanduser("~"))
     linhas.append(f"Disco (pasta pessoal): {disco.free / 2**30:.0f} GB livres de {disco.total / 2**30:.0f}")
     for nome in sorted(atividade):
         linhas.append(f"Atividade do disco {nome}: {linha_atividade(atividade[nome])}")
-    for bateria in glob.glob(SYS + "/class/power_supply/BAT*"):
-        linhas.append(f"Bateria: {v(ler_num(bateria + '/capacity'), '{:.0f}%')} "
-                      f"({ler(bateria + '/status') or 'estado desconhecido'})")
+    for carga, situacao in ler_baterias():
+        linhas.append(f"Bateria: {v(carga, '{:.0f}%')} ({situacao})")
+    if dica_sensores():
+        linhas.append(dica_sensores())
     with trava_sessao:
         acumulado = resumo_historico(historico)
     if limites:
@@ -1004,6 +1052,17 @@ def responder(msg):
     raise LookupError("Metodo nao suportado")
 
 
+if WINDOWS:
+    sys.path.insert(0, PASTA)  # o Python portatil nao inclui a pasta do script
+    import plataforma_windows as _win
+    globals().update({nome: getattr(_win, nome) for nome in _win.SUBSTITUI})
+
+
+class ServidorHTTP(ThreadingHTTPServer):
+    allow_reuse_address = not WINDOWS  # no Windows, permitiria duas copias na mesma porta
+    daemon_threads = True
+
+
 class Servidor(BaseHTTPRequestHandler):
     def enviar(self, codigo, corpo=None):
         dados = b"" if corpo is None else json.dumps(corpo).encode()
@@ -1051,8 +1110,13 @@ class Servidor(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    if WINDOWS:
+        CHAVE = CHAVE or _win.preparar()
     if len(CHAVE) < 32:
         sys.exit("Defina PRINT_CHAVE com pelo menos 32 caracteres (use o print.sh).")
+    servidor = ServidorHTTP(("127.0.0.1", PORTA), Servidor)
+    if WINDOWS:
+        _win.ao_iniciar(MARCA)
     carregar_limites()
     threading.Thread(target=acompanhar, daemon=True).start()
-    ThreadingHTTPServer(("127.0.0.1", PORTA), Servidor).serve_forever()
+    servidor.serve_forever()
