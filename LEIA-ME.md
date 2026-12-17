@@ -24,6 +24,7 @@ A medição de consumo começa sozinha na primeira vez que o Claude usa o servi�
 
 - Durante o jogo: "olha a tela, o que eu faço agora?"
 - Desempenho: "como está meu PC?" ou "por que o jogo está travando?"
+- Loading lento: "por que está demorando para carregar?"
 - Alertas: "me avise se a CPU passar de 85 graus"
 - No final: "terminei de jogar"
 
@@ -32,6 +33,10 @@ A medição de consumo começa sozinha na primeira vez que o Claude usa o servi�
 O Claude consulta FPS e quadro mais lento, temperatura e uso de CPU e GPU, consumo em watts, memória RAM e de vídeo, ventoinhas, espaço em disco e bateria. Com uma sessão aberta ou limites ativos, o serviço mede a cada 15 segundos e mostra média, mínimo e máximo no final.
 
 O FPS só é medido no modo jogo. Sensores que o seu PC não oferece aparecem como "não disponível".
+
+## Carregamento demorado
+
+Durante o loading, peça "por que está demorando para carregar?". O Claude mede a ocupação, a velocidade e o tempo de espera de cada disco, mostra em qual deles o jogo está e compara com o uso da CPU. Se quiser, ele também testa a velocidade lendo um arquivo do jogo por 5 segundos, sem gravar nada. A saúde do disco (SMART) não é lida.
 
 ## Alertas de limite
 
@@ -54,7 +59,7 @@ A contagem zera quando uma sessão começa ou termina, após 6 horas sem prints 
 ## Segurança e privacidade
 
 - Cada instalação gera a própria chave. Não a compartilhe nem publique: quem tem a URL e a chave consegue ver sua tela.
-- O serviço tira prints e lê os sensores de desempenho, o nome do jogo aberto e o espaço em disco. Os limites de alerta são a única configuração que ele altera. Ele não controla o PC nem lê seus documentos.
+- O serviço tira prints e lê os sensores de desempenho, o nome do jogo aberto e os dados dos discos. No teste de leitura, lê um arquivo do jogo e descarta o conteúdo. Os limites de alerta são a única configuração que ele altera. Ele não controla o PC nem lê seus documentos.
 - Os prints vão para a sua conversa no Claude. O servidor não guarda cópias.
 - O serviço liga junto com o PC. Desligue quando não for usar.
 - Em jogos online, confira se as regras permitem ajuda externa.

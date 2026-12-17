@@ -9,7 +9,9 @@ import glob
 import hmac
 import json
 import math
+import mmap
 import os
+import random
 import re
 import shutil
 import socket
@@ -45,7 +47,7 @@ INSTRUCOES = (
     "iniciar_sessao antes de qualquer print, sem esperar a pessoa pedir. Depois, tire um "
     "print por pedido. Quando ela terminar de jogar ou perguntar o consumo, chame "
     "encerrar_sessao e informe o uso e o desempenho do PC. Para temperatura, FPS, memoria "
-    "ou travamentos, use ver_desempenho; para avisos de limite, definir_limites. Se ela disser que nao quer a medicao, nao a faca."
+    "ou travamentos, use ver_desempenho; para loading demorado, ver_armazenamento; para avisos de limite, definir_limites. Se ela disser que nao quer a medicao, nao a faca."
 )
 
 INICIO = (
@@ -91,6 +93,23 @@ FERRAMENTAS = [
                        "lentidao, travamento ou aquecimento. Leva cerca de 3 segundos.",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
         "annotations": {"title": "Ver desempenho do PC", "readOnlyHint": True},
+    },
+    {
+        "name": "ver_armazenamento",
+        "description": "Mede os discos do PC: ocupacao, velocidade, tempo de espera, temperatura, "
+                       "espaco livre e em qual disco o jogo esta. Use para carregamento (loading) "
+                       "demorado, de preferencia enquanto o jogo esta carregando. Com testar_leitura, "
+                       "mede tambem a velocidade do disco lendo um arquivo do jogo, sem gravar nada; "
+                       "prefira esse teste fora do carregamento.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "segundos": {"type": "number", "description": "Tempo de medicao, 1 a 20 (padrao 5)"},
+                "testar_leitura": {"type": "boolean", "description": "Faz o teste de 5 segundos"},
+            },
+            "additionalProperties": False,
+        },
+        "annotations": {"title": "Ver armazenamento", "readOnlyHint": True},
     },
     {
         "name": "definir_limites",
@@ -353,15 +372,237 @@ def jogo_aberto():
     return None
 
 
-def nome_do_jogo(appid):
+def bibliotecas():
+    """Pastas steamapps de todas as bibliotecas da Steam (interna, cartao, outros discos)."""
     raiz = os.path.expanduser("~/.local/share/Steam/steamapps")
     pastas = [raiz] + [p + "/steamapps" for p in
                        re.findall(r'"path"\s+"([^"]+)"', ler(raiz + "/libraryfolders.vdf") or "")]
-    for pasta in pastas:
-        achado = re.search(r'"name"\s+"([^"]+)"', ler(f"{pasta}/appmanifest_{appid}.acf") or "")
-        if achado:
-            return achado[1]
+    unicas = {}
+    for p in pastas:
+        if os.path.isdir(p):
+            unicas.setdefault(os.path.realpath(p), None)
+    return list(unicas)
+
+
+def achar_jogo(appid):
+    """(nome, pasta do jogo) ou (None, None)."""
+    for pasta in bibliotecas():
+        manifesto = ler(f"{pasta}/appmanifest_{appid}.acf") or ""
+        nome = re.search(r'"name"\s+"([^"]+)"', manifesto)
+        if nome:
+            local = re.search(r'"installdir"\s+"([^"/]+)"', manifesto)
+            return nome[1], f"{pasta}/common/{local[1]}" if local else pasta
+    return None, None
+
+
+# ------------------------------------------------------------- armazenamento
+
+def ler_discos():
+    """{disco: contadores} do kernel; ignora discos virtuais."""
+    discos = {}
+    for caminho in glob.glob(SYS + "/block/*"):
+        nome = os.path.basename(caminho)
+        campos = (ler(caminho + "/stat") or "").split()
+        if re.match(r"(loop|ram|zram|dm-|md|sr|fd)", nome) or len(campos) < 10:
+            continue
+        c = [int(x) for x in campos]
+        if not ler_num(caminho + "/size"):
+            continue
+        discos[nome] = {"leituras": c[0], "lidos": c[2] * 512, "ms_leitura": c[3],
+                        "escritas": c[4], "gravados": c[6] * 512, "ms_escrita": c[7],
+                        "ocupado_ms": c[9]}
+    return discos
+
+
+def atividade_discos(antes, depois, segundos):
+    saida = {}
+    for nome, d in depois.items():
+        if nome not in antes or segundos <= 0:
+            continue
+        x = {k: max(0, d[k] - antes[nome][k]) for k in d}
+        saida[nome] = {
+            "leitura": x["lidos"] / segundos / 1e6, "escrita": x["gravados"] / segundos / 1e6,
+            "ocupado": min(100, x["ocupado_ms"] / segundos / 10),
+            "espera_leitura": x["ms_leitura"] / x["leituras"] if x["leituras"] else None,
+            "espera_escrita": x["ms_escrita"] / x["escritas"] if x["escritas"] else None}
+    return saida
+
+
+def descrever_disco(nome):
+    base = f"{SYS}/block/{nome}"
+    if nome.startswith("mmcblk"):
+        tipo = "cartao SD ou eMMC"
+    elif nome.startswith("nvme"):
+        tipo = "SSD NVMe"
+    else:
+        tipo = "HD" if ler(base + "/queue/rotational") == "1" else "SSD ou pendrive"
+        if "/usb" in os.path.realpath(base):
+            tipo += " via USB"
+    modelo = ler(base + "/device/model") or ler(base + "/device/name") or ""
+    tamanho = (ler_num(base + "/size") or 0) * 512 / 1e9
+    return f"{nome}: {tipo}{', ' + modelo if modelo else ''}, {tamanho:.0f} GB"
+
+
+def temperatura_disco(nome):
+    base = f"{SYS}/block/{nome}/device"
+    for hwmon in glob.glob(base + "/hwmon*") + glob.glob(base + "/hwmon/hwmon*"):
+        temps = temperaturas(hwmon)
+        if temps:
+            return temps.get("Composite", max(temps.values()))
     return None
+
+
+def conexao_disco(nome):
+    """Velocidade do barramento PCIe do NVMe, se estiver abaixo do maximo."""
+    base = f"{SYS}/block/{nome}/device/device"
+    atual = [ler(base + "/current_link_" + x) for x in ("speed", "width")]
+    maximo = [ler(base + "/max_link_" + x) for x in ("speed", "width")]
+    if None in atual + maximo or atual == maximo:
+        return None
+    return f"conexao PCIe em {atual[0]} x{atual[1]}, maximo {maximo[0]} x{maximo[1]}"
+
+
+def disco_da_pasta(pasta):
+    """Nome do disco fisico que guarda a pasta, pela tabela de montagens."""
+    melhor, origem = "", None
+    real = os.path.realpath(pasta)
+    for linha in (ler(PROC + "/self/mountinfo") or "").splitlines():
+        esq, _, dir_ = linha.partition(" - ")
+        if len(dir_.split()) < 2:
+            continue
+        ponto = esq.split()[4].replace("\\040", " ")
+        if (real == ponto or real.startswith(ponto.rstrip("/") + "/")) and len(ponto) >= len(melhor):
+            melhor, origem = ponto, dir_.split()[1]
+    if not origem or not origem.startswith("/dev/"):
+        return None
+    particao = os.path.basename(os.path.realpath(origem))
+    for caminho in glob.glob(SYS + "/block/*"):
+        nome = os.path.basename(caminho)
+        if particao == nome or os.path.isdir(f"{caminho}/{particao}"):
+            return nome
+    return None
+
+
+def pressao(recurso):
+    """% do tempo, nos ultimos 10 s, em que algo ficou parado esperando o recurso."""
+    achado = re.search(r"some avg10=([\d.]+)", ler(f"{PROC}/pressure/{recurso}") or "")
+    return float(achado[1]) if achado else None
+
+
+def maior_arquivo(pasta):
+    maior, escolhido, vistos = 0, None, 0
+    for raiz, _, nomes in os.walk(pasta):
+        for nome in nomes:
+            vistos += 1
+            caminho = os.path.join(raiz, nome)
+            try:
+                tam = os.lstat(caminho).st_size if not os.path.islink(caminho) else 0
+            except OSError:
+                continue
+            if tam > maior:
+                maior, escolhido = tam, caminho
+        if vistos > 50000:
+            break
+    return escolhido, maior
+
+
+def testar_leitura(pasta):
+    """Le um arquivo que ja existe, sem cache e sem gravar nada: 3 s em ordem e 2 s aleatorio."""
+    arquivo, tamanho = maior_arquivo(pasta)
+    if not arquivo or tamanho < 64 * 2**20:
+        return "Teste de leitura: nao achei um arquivo grande o bastante."
+    bloco, pequeno = 2**20, 4096
+    memoria = mmap.mmap(-1, bloco)  # O_DIRECT exige memoria alinhada
+    try:
+        f = os.open(arquivo, os.O_RDONLY | os.O_DIRECT)
+    except OSError as e:
+        return f"Teste de leitura: nao foi possivel neste disco ({e.strerror})."
+    visao = memoryview(memoria)
+    try:
+        lido, pos, inicio = 0, 0, time.monotonic()
+        while (gasto := time.monotonic() - inicio) < 3:
+            if pos + bloco > tamanho:
+                pos = 0
+            lido += os.preadv(f, [visao], pos)
+            pos += bloco
+        sequencial = lido / gasto / 1e6
+        esperas, inicio = [], time.monotonic()
+        while time.monotonic() - inicio < 2:
+            um = time.monotonic()
+            os.preadv(f, [visao[:pequeno]], random.randrange(tamanho // pequeno) * pequeno)
+            esperas.append(time.monotonic() - um)
+    except OSError as e:
+        return f"Teste de leitura: falhou ({e.strerror}). Erros de leitura podem indicar defeito."
+    finally:
+        os.close(f)
+        visao.release()
+        memoria.close()
+    esperas.sort()
+    return (f"Teste de leitura: {sequencial:.0f} MB/s em ordem; blocos pequenos aleatorios em "
+            f"{1000 * sum(esperas) / len(esperas):.2f} ms em media "
+            f"(1% mais lentos acima de {1000 * esperas[int(len(esperas) * .99)]:.2f} ms)")
+
+
+def linha_atividade(a):
+    partes = [f"ocupado {a['ocupado']:.0f}%", f"lendo {a['leitura']:.1f} MB/s",
+              f"gravando {a['escrita']:.1f} MB/s"]
+    if a["espera_leitura"] is not None:
+        partes.append(f"espera por leitura {a['espera_leitura']:.1f} ms")
+    if a["espera_escrita"] is not None:
+        partes.append(f"espera por gravacao {a['espera_escrita']:.1f} ms")
+    return ", ".join(partes)
+
+
+def ver_armazenamento(args):
+    segundos = args.get("segundos", 5)
+    if isinstance(segundos, bool) or not isinstance(segundos, (int, float)) or not 1 <= segundos <= 20:
+        raise ValueError("segundos deve ficar entre 1 e 20")
+    antes, cpu_antes, inicio = ler_discos(), tempos_cpu(), time.monotonic()
+    time.sleep(segundos)
+    depois, cpu_depois, gasto = ler_discos(), tempos_cpu(), time.monotonic() - inicio
+    atividade = atividade_discos(antes, depois, gasto)
+    appid = jogo_aberto()
+    nome, pasta = achar_jogo(appid) if appid else (None, None)
+    disco_jogo = disco_da_pasta(pasta) if pasta else None
+    linhas = [f"Medido durante {gasto:.0f} s."]
+    if nome:
+        linhas.append(f"Jogo aberto: {nome}, instalado em {disco_jogo or 'disco nao identificado'}")
+    for disco in sorted(atividade):
+        extra = [x for x in (conexao_disco(disco),) if x]
+        graus = temperatura_disco(disco)
+        if graus is not None:
+            extra.insert(0, f"temperatura {graus:.0f} C")
+        linhas.append(f"\n{descrever_disco(disco)}{' (disco do jogo)' if disco == disco_jogo else ''}")
+        linhas.append("  " + linha_atividade(atividade[disco]))
+        if extra:
+            linhas.append("  " + "; ".join(extra))
+    if not atividade:
+        linhas.append("Nenhum disco fisico encontrado.")
+    linhas.append("")
+    for local in bibliotecas() or [os.path.expanduser("~")]:
+        try:
+            uso = shutil.disk_usage(local)
+        except OSError:
+            continue
+        linhas.append(f"Biblioteca em {disco_da_pasta(local) or 'disco nao identificado'}: "
+                      f"{uso.free / 1e9:.0f} GB livres de {uso.total / 1e9:.0f} "
+                      f"({100 * uso.free / uso.total:.0f}%)")
+    total, parado = (b - a for a, b in zip(cpu_antes, cpu_depois))
+    if total > 0:
+        linhas.append(f"Uso da CPU no periodo: {100 * (1 - parado / total):.0f}%")
+    for recurso, rotulo in (("io", "disco"), ("memory", "memoria"), ("cpu", "CPU")):
+        p = pressao(recurso)
+        if p is not None:
+            linhas.append(f"Tempo com programas parados esperando {rotulo} (ultimos 10 s): {p:.0f}%")
+    if args.get("testar_leitura") is True:
+        alvo = pasta if pasta and os.path.isdir(pasta) else next(iter(bibliotecas()), None)
+        linhas.append("\n" + (f"Disco testado: {disco_da_pasta(alvo) or 'nao identificado'}\n"
+                              + testar_leitura(alvo) if alvo else "Teste de leitura: nenhuma biblioteca."))
+    linhas.append("\nComo interpretar: carregamento lento por causa do disco costuma mostrar o disco do "
+                  "jogo perto de 100% ocupado e espera alta por disco. Disco folgado com CPU alta aponta "
+                  "para processamento, como descompactacao ou shaders; tudo folgado aponta para o jogo ou "
+                  "a rede. So vale se medido durante o carregamento. A saude (SMART) nao e lida.")
+    return "\n".join(linhas)
 
 
 def medir_quadros(appid, segundos):
@@ -585,8 +826,11 @@ def retirar_avisos():
 
 def acompanhar():
     """Mede a cada 15 s, com sessao em uso nas ultimas 2 horas ou com limites ativos."""
+    discos, quando = ler_discos(), time.monotonic()
     while True:
         time.sleep(INTERVALO)
+        antes, discos = discos, ler_discos()
+        passou, quando = time.monotonic() - quando, time.monotonic()
         em_sessao = sessao["aberta"] and time.time() - sessao["ultimo"] <= 7200
         if not em_sessao and not limites:
             continue
@@ -594,7 +838,10 @@ def acompanhar():
             gpu, mem, cpu = ler_gpu(), ler_memoria(), temperatura_cpu()
             fps = medir_fps(1)[1] if em_sessao or "fps_minimo" in limites else None
             if em_sessao:
-                anotar(cpu=cpu, gpu=gpu.get("temp"), ram=mem.get("usada"), fps=fps)
+                ativos = atividade_discos(antes, discos, passou).values()
+                anotar(cpu=cpu, gpu=gpu.get("temp"), ram=mem.get("usada"), fps=fps,
+                       disco=max((a["ocupado"] for a in ativos), default=None),
+                       leitura=max((a["leitura"] for a in ativos), default=None))
             verificar_limites({"cpu": cpu, "gpu": gpu.get("temp"),
                                "gpu_ponto_quente": gpu.get("quente"), "fps_minimo": fps,
                                "ram": 100 * mem["usada"] / mem["total"] if mem else None})
@@ -605,7 +852,9 @@ def acompanhar():
 def resumo_historico(dados):
     linhas = []
     for nome, rotulo, un in (("fps", "FPS", ""), ("cpu", "Temperatura da CPU", " C"),
-                             ("gpu", "Temperatura da GPU", " C"), ("ram", "Memoria usada", " GB")):
+                             ("gpu", "Temperatura da GPU", " C"), ("ram", "Memoria usada", " GB"),
+                             ("disco", "Disco mais ocupado", "%"),
+                             ("leitura", "Leitura do disco", " MB/s")):
         if nome in dados:
             soma, n, menor, maior = dados[nome]
             casas = 1 if nome == "ram" else 0
@@ -615,11 +864,12 @@ def resumo_historico(dados):
 
 
 def ver_desempenho():
-    antes = tempos_cpu()
+    antes, discos = tempos_cpu(), ler_discos()
     inicio = time.monotonic()
     appid, fps, lento = medir_fps(2.5)
     time.sleep(max(0, 1 - (time.monotonic() - inicio)))
     total, parado = (b - a for a, b in zip(antes, tempos_cpu()))
+    atividade = atividade_discos(discos, ler_discos(), time.monotonic() - inicio)
     cpu, gpu, mem = temperatura_cpu(), ler_gpu(), ler_memoria()
     anotar(cpu=cpu, gpu=gpu.get("temp"), ram=mem.get("usada"), fps=fps)
 
@@ -630,7 +880,7 @@ def ver_desempenho():
              if (f := ler_num(c, 1e6))]
     linhas = []
     if appid:
-        linhas.append(f"Jogo: {nome_do_jogo(appid) or 'sem nome na Steam'} (AppID {appid})")
+        linhas.append(f"Jogo: {achar_jogo(appid)[0] or 'sem nome na Steam'} (AppID {appid})")
     if fps:
         linhas.append(f"FPS: {fps:.0f} em media nos ultimos 2,5 s; quadro mais lento {lento:.1f} ms")
     elif not modo_jogo_ativo():
@@ -654,6 +904,8 @@ def ver_desempenho():
         linhas.append("Ventoinhas: " + ", ".join(f"{r:.0f} rpm" for r in ventoinhas))
     disco = shutil.disk_usage(os.path.expanduser("~"))
     linhas.append(f"Disco (pasta pessoal): {disco.free / 2**30:.0f} GB livres de {disco.total / 2**30:.0f}")
+    for nome in sorted(atividade):
+        linhas.append(f"Atividade do disco {nome}: {linha_atividade(atividade[nome])}")
     for bateria in glob.glob(SYS + "/class/power_supply/BAT*"):
         linhas.append(f"Bateria: {v(ler_num(bateria + '/capacity'), '{:.0f}%')} "
                       f"({ler(bateria + '/status') or 'estado desconhecido'})")
@@ -705,9 +957,10 @@ def chamar(params):
             if sessao["aberta"]:
                 sessao["ultimo"] = time.time()
         return {"content": [{"type": "text", "text": ver_desempenho()}]}
-    if params.get("name") == "definir_limites":
+    if params.get("name") in ("definir_limites", "ver_armazenamento"):
+        funcao = definir_limites if params["name"] == "definir_limites" else ver_armazenamento
         try:
-            return {"content": [{"type": "text", "text": definir_limites(params.get("arguments") or {})}]}
+            return {"content": [{"type": "text", "text": funcao(params.get("arguments") or {})}]}
         except ValueError as e:
             return {"content": [{"type": "text", "text": str(e)}], "isError": True}
     if params.get("name") == "encerrar_sessao":
