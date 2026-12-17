@@ -23,7 +23,14 @@ Projeto independente, sem vínculo com a Anthropic, a Valve ou a Tailscale.
 A medição de consumo começa sozinha na primeira vez que o Claude usa o serviço em uma conversa. Se não quiser, diga "sem medição".
 
 - Durante o jogo: "olha a tela, o que eu faço agora?"
+- Desempenho: "como está meu PC?" ou "por que o jogo está travando?"
 - No final: "terminei de jogar"
+
+## Desempenho do PC
+
+O Claude consulta FPS e quadro mais lento, temperatura e uso de CPU e GPU, consumo em watts, memória RAM e de vídeo, ventoinhas, espaço em disco e bateria. Com uma sessão aberta, o serviço mede a cada 15 segundos e mostra média, mínimo e máximo no final.
+
+O FPS só é medido no modo jogo. Sensores que o seu PC não oferece aparecem como "não disponível".
 
 ## O que o resumo de consumo mostra
 
@@ -40,7 +47,7 @@ A contagem zera quando uma sessão começa ou termina, após 6 horas sem prints 
 ## Segurança e privacidade
 
 - Cada instalação gera a própria chave. Não a compartilhe nem publique: quem tem a URL e a chave consegue ver sua tela.
-- O serviço só tira prints. Ele não controla o PC nem lê arquivos.
+- O serviço tira prints e lê os sensores de desempenho, o nome do jogo aberto e o espaço em disco. Ele não controla o PC nem lê seus documentos.
 - Os prints vão para a sua conversa no Claude. O servidor não guarda cópias.
 - O serviço liga junto com o PC. Desligue quando não for usar.
 - Em jogos online, confira se as regras permitem ajuda externa.

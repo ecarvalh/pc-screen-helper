@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
-"""PC Screen Helper. Servidor MCP minimo: print da tela e resumo de uso (SteamOS, modo jogo e desktop).
+"""PC Screen Helper. Servidor MCP minimo: print da tela, desempenho e resumo de uso (SteamOS, modo jogo e desktop).
 
 Usa apenas a biblioteca padrao do Python. Escuta so em 127.0.0.1; o acesso
 externo passa pelo tunel e exige a chave no cabecalho Authorization.
 """
 import base64
+import glob
 import hmac
 import json
 import math
 import os
+import re
 import shutil
 import socket
 import struct
@@ -41,7 +43,8 @@ INSTRUCOES = (
     "por padrao. Na primeira vez que usar este servico em uma conversa, chame "
     "iniciar_sessao antes de qualquer print, sem esperar a pessoa pedir. Depois, tire um "
     "print por pedido. Quando ela terminar de jogar ou perguntar o consumo, chame "
-    "encerrar_sessao e informe o uso. Se ela disser que nao quer a medicao, nao a faca."
+    "encerrar_sessao e informe o uso e o desempenho do PC. Para temperatura, FPS, memoria "
+    "ou travamentos, use ver_desempenho. Se ela disser que nao quer a medicao, nao a faca."
 )
 
 INICIO = (
@@ -80,8 +83,17 @@ FERRAMENTAS = [
         "annotations": {"title": "Tirar print da tela", "readOnlyHint": True},
     },
     {
+        "name": "ver_desempenho",
+        "description": "Mostra o desempenho do PC agora: FPS do jogo, temperatura e uso de CPU e "
+                       "GPU, memoria RAM e de video, ventoinhas, disco e bateria, com media e "
+                       "maximo da sessao. Use quando a pessoa perguntar do PC ou reclamar de "
+                       "lentidao, travamento ou aquecimento. Leva cerca de 3 segundos.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+        "annotations": {"title": "Ver desempenho do PC", "readOnlyHint": True},
+    },
+    {
         "name": "encerrar_sessao",
-        "description": "Fecha a sessao de jogo: devolve quantos prints foram enviados e os "
+        "description": "Fecha a sessao de jogo: devolve o desempenho medio do PC, os prints e os "
                        "tokens estimados, e zera a contagem. Use quando a pessoa disser que "
                        "terminou de jogar ou perguntar quanto a sessao consumiu.",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
@@ -112,6 +124,7 @@ def marcar(ativa):
 
 
 def zerar_sessao():
+    historico.clear()
     sessao.update(aberta=False, inicio=0.0, ultimo=0.0, prints=0, alta=0, padrao=0)
 
 
@@ -144,6 +157,7 @@ def registrar_print(largura, altura):
 def encerrar_sessao():
     with trava_sessao:
         fim = dict(sessao)
+        desempenho = resumo_historico(historico)
         zerar_sessao()
     marcar(False)
     if not fim["prints"]:
@@ -154,6 +168,8 @@ def encerrar_sessao():
                  else f"{fim['padrao']} a {fim['alta']}, conforme o modelo")
         resumo = (f"Prints enviados: {fim['prints']}\nDuracao: {minutos} min\n"
                   f"Tokens estimados so das imagens, contadas uma vez: {faixa}")
+    if desempenho:
+        resumo += "\n\nDesempenho do PC na sessao:\n" + desempenho
     return resumo + "\n\n" + ORIENTACAO
 
 
@@ -197,6 +213,290 @@ def ambiente_desktop():
     except (OSError, subprocess.SubprocessError):
         pass
     return amb
+
+
+# ---------------------------------------------------------------- desempenho
+
+SYS = os.environ.get("PSH_SYS", "/sys")
+PROC = os.environ.get("PSH_PROC", "/proc")
+INTERVALO = float(os.environ.get("PSH_INTERVALO", "15"))
+
+
+def ler(caminho):
+    try:
+        with open(caminho, errors="replace") as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def ler_num(caminho, divisor=1):
+    try:
+        return float(ler(caminho)) / divisor
+    except (TypeError, ValueError):
+        return None
+
+
+def temperaturas(hwmon):
+    """{rotulo: graus} de um sensor; o kernel informa em milesimos de grau."""
+    saida = {}
+    for entrada in sorted(glob.glob(hwmon + "/temp*_input")):
+        valor = ler_num(entrada, 1000)
+        if valor is not None and 0 < valor < 150:
+            rotulo = ler(entrada.replace("_input", "_label")) or os.path.basename(entrada)[:-6]
+            saida[rotulo] = valor
+    return saida
+
+
+def temperatura_cpu():
+    for hwmon in sorted(glob.glob(SYS + "/class/hwmon/hwmon*")):
+        if ler(hwmon + "/name") in ("k10temp", "zenpower", "coretemp"):
+            temps = temperaturas(hwmon)
+            for rotulo in ("Tdie", "Tctl", "Package id 0"):
+                if rotulo in temps:
+                    return temps[rotulo]
+            if temps:
+                return max(temps.values())
+    return None
+
+
+def ler_gpu():
+    """Placa com mais memoria de video: com chip integrado e dedicada, a dedicada."""
+    placas = []
+    for disp in glob.glob(SYS + "/class/drm/card[0-9]/device"):
+        if ler_num(disp + "/gpu_busy_percent") is None:
+            continue
+        g = {"uso": ler_num(disp + "/gpu_busy_percent"),
+             "vram": ler_num(disp + "/mem_info_vram_used", 2**30),
+             "vram_total": ler_num(disp + "/mem_info_vram_total", 2**30)}
+        for hwmon in glob.glob(disp + "/hwmon/hwmon*"):
+            temps = temperaturas(hwmon)
+            g["temp"] = temps.get("edge", max(temps.values()) if temps else None)
+            g["quente"] = temps.get("junction")
+            g["watts"] = (ler_num(hwmon + "/power1_average", 1e6)
+                          or ler_num(hwmon + "/power1_input", 1e6))
+            g["mhz"] = ler_num(hwmon + "/freq1_input", 1e6)
+        placas.append(g)
+    if placas:
+        return max(placas, key=lambda g: g["vram_total"] or 0)
+    if shutil.which("nvidia-smi"):
+        try:
+            r = rodar(["nvidia-smi", "--format=csv,noheader,nounits", "--query-gpu="
+                       "utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,"
+                       "clocks.gr"])
+            v = []
+            for campo in r.stdout.splitlines()[0].split(","):
+                try:
+                    v.append(float(campo))
+                except ValueError:
+                    v.append(None)
+            return {"uso": v[0], "vram": v[1] and v[1] / 1024, "vram_total": v[2] and v[2] / 1024,
+                    "temp": v[3], "watts": v[4], "mhz": v[5]}
+        except (OSError, IndexError, subprocess.SubprocessError):
+            pass
+    return {}
+
+
+def ler_memoria():
+    m = {}
+    for linha in (ler(PROC + "/meminfo") or "").splitlines():
+        nome, _, resto = linha.partition(":")
+        if resto.split():
+            m[nome] = int(resto.split()[0]) / 2**20
+    if "MemTotal" not in m or "MemAvailable" not in m:
+        return {}
+    return {"usada": m["MemTotal"] - m["MemAvailable"], "total": m["MemTotal"],
+            "swap": m.get("SwapTotal", 0) - m.get("SwapFree", 0), "swap_total": m.get("SwapTotal", 0)}
+
+
+def tempos_cpu():
+    campos = [int(x) for x in (ler(PROC + "/stat") or "cpu 0 0 0 0 0").splitlines()[0].split()[1:9]]
+    return sum(campos), campos[3] + (campos[4] if len(campos) > 4 else 0)
+
+
+def jogo_aberto():
+    """AppID do jogo em primeiro plano, pelo gamescope ou pelo processo da Steam."""
+    try:
+        r = rodar(["xprop", "-display", ":0", "-root", "GAMESCOPE_FOCUSED_APP_GFX"])
+        achado = re.search(r"= (\d+)", r.stdout)
+        if achado and int(achado[1]) not in (0, 769):  # 769 e a propria Steam
+            return int(achado[1])
+    except (OSError, subprocess.SubprocessError):
+        pass
+    for caminho in glob.glob(PROC + "/[0-9]*/cmdline"):
+        achado = re.search(r"SteamLaunch\0AppId=(\d+)", ler(caminho) or "")
+        if achado and int(achado[1]):
+            return int(achado[1])
+    return None
+
+
+def nome_do_jogo(appid):
+    raiz = os.path.expanduser("~/.local/share/Steam/steamapps")
+    pastas = [raiz] + [p + "/steamapps" for p in
+                       re.findall(r'"path"\s+"([^"]+)"', ler(raiz + "/libraryfolders.vdf") or "")]
+    for pasta in pastas:
+        achado = re.search(r'"name"\s+"([^"]+)"', ler(f"{pasta}/appmanifest_{appid}.acf") or "")
+        if achado:
+            return achado[1]
+    return None
+
+
+def medir_quadros(appid, segundos):
+    """Tempos de quadro (ms) pelo protocolo Wayland do gamescope, sem afetar o jogo."""
+    def texto(valor):
+        dados = valor.encode() + b"\0"
+        return struct.pack("=I", len(dados)) + dados + b"\0" * (-len(dados) % 4)
+
+    quadros, controle, buffer = [], False, b""
+    with socket.socket(socket.AF_UNIX) as s:
+        def enviar(objeto, codigo, corpo=b""):
+            s.sendall(struct.pack("=II", objeto, (len(corpo) + 8) << 16 | codigo) + corpo)
+
+        s.settimeout(1)
+        s.connect(os.path.join(PASTA_EXEC, "gamescope-0"))
+        enviar(1, 1, struct.pack("=I", 2))  # wl_display.get_registry -> objeto 2
+        fim = time.monotonic() + segundos
+        while (resta := fim - time.monotonic()) > 0:
+            s.settimeout(resta)
+            try:
+                dados = s.recv(65536)
+            except TimeoutError:
+                break
+            if not dados:
+                break
+            buffer += dados
+            while len(buffer) >= 8:
+                objeto, cabeca = struct.unpack_from("=II", buffer)
+                tamanho, codigo = cabeca >> 16, cabeca & 0xFFFF
+                if tamanho < 8 or len(buffer) < tamanho:
+                    break
+                corpo, buffer = buffer[8:tamanho], buffer[tamanho:]
+                if objeto == 1 and codigo == 0:
+                    return quadros  # erro de protocolo
+                if objeto == 2 and codigo == 0 and not controle:
+                    numero, n = struct.unpack_from("=II", corpo)
+                    nome = corpo[8:8 + n - 1]
+                    versao = struct.unpack_from("=I", corpo, 8 + n + (-n % 4))[0]
+                    if nome == b"gamescope_control":
+                        if versao < 6:
+                            return quadros
+                        enviar(2, 0, struct.pack("=I", numero) + texto("gamescope_control")
+                               + struct.pack("=II", 6, 3))
+                        enviar(3, 6, struct.pack("=I", appid))
+                        controle = True
+                elif objeto == 3 and codigo == 3:  # app_performance_stats
+                    _, baixo, alto = struct.unpack("=III", corpo)
+                    ms = (alto << 32 | baixo) / 1e6
+                    if 0 < ms < 5000:
+                        quadros.append(ms)
+                    enviar(3, 6, struct.pack("=I", appid))
+    return quadros
+
+
+def medir_fps(segundos):
+    """(appid, fps medio, quadro mais lento em ms); None no que nao der para medir."""
+    if not modo_jogo_ativo():
+        return None, None, None
+    appid = jogo_aberto()
+    if not appid:
+        return None, None, None
+    try:
+        quadros = medir_quadros(appid, segundos)
+    except (OSError, struct.error):
+        quadros = []
+    if len(quadros) < 2:
+        return appid, None, None
+    return appid, 1000 * len(quadros) / sum(quadros), max(quadros)
+
+
+historico = {}
+
+
+def anotar(**valores):
+    """Guarda soma, quantidade, minimo e maximo de cada medida da sessao."""
+    with trava_sessao:
+        if not sessao["aberta"]:
+            return
+        for nome, v in valores.items():
+            if v is not None:
+                soma, n, menor, maior = historico.get(nome, (0, 0, v, v))
+                historico[nome] = (soma + v, n + 1, min(menor, v), max(maior, v))
+
+
+def acompanhar():
+    """Mede a cada 15 s, so com sessao aberta e usada nas ultimas 2 horas."""
+    while True:
+        time.sleep(INTERVALO)
+        if not sessao["aberta"] or time.time() - sessao["ultimo"] > 7200:
+            continue
+        try:
+            gpu = ler_gpu()
+            anotar(cpu=temperatura_cpu(), gpu=gpu.get("temp"), ram=ler_memoria().get("usada"),
+                   fps=medir_fps(1)[1])
+        except Exception as e:  # uma leitura ruim nao pode parar o acompanhamento
+            print("falha ao acompanhar:", e, flush=True)
+
+
+def resumo_historico(dados):
+    linhas = []
+    for nome, rotulo, un in (("fps", "FPS", ""), ("cpu", "Temperatura da CPU", " C"),
+                             ("gpu", "Temperatura da GPU", " C"), ("ram", "Memoria usada", " GB")):
+        if nome in dados:
+            soma, n, menor, maior = dados[nome]
+            casas = 1 if nome == "ram" else 0
+            linhas.append(f"{rotulo}: media {soma / n:.{casas}f}{un}, minimo {menor:.{casas}f}{un}, "
+                          f"maximo {maior:.{casas}f}{un} ({n} medidas)")
+    return "\n".join(linhas)
+
+
+def ver_desempenho():
+    antes = tempos_cpu()
+    inicio = time.monotonic()
+    appid, fps, lento = medir_fps(2.5)
+    time.sleep(max(0, 1 - (time.monotonic() - inicio)))
+    total, parado = (b - a for a, b in zip(antes, tempos_cpu()))
+    cpu, gpu, mem = temperatura_cpu(), ler_gpu(), ler_memoria()
+    anotar(cpu=cpu, gpu=gpu.get("temp"), ram=mem.get("usada"), fps=fps)
+
+    def v(valor, formato):
+        return formato.format(valor) if valor is not None else "nao disponivel"
+
+    freqs = [f for c in glob.glob(SYS + "/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_cur_freq")
+             if (f := ler_num(c, 1e6))]
+    linhas = []
+    if appid:
+        linhas.append(f"Jogo: {nome_do_jogo(appid) or 'sem nome na Steam'} (AppID {appid})")
+    if fps:
+        linhas.append(f"FPS: {fps:.0f} em media nos ultimos 2,5 s; quadro mais lento {lento:.1f} ms")
+    elif not modo_jogo_ativo():
+        linhas.append("FPS: so e medido no modo jogo")
+    else:
+        linhas.append("FPS: nao disponivel (nenhum jogo desenhando na tela agora)")
+    linhas.append(f"CPU: temperatura {v(cpu, '{:.0f} C')}, "
+                  f"uso {v(100 * (1 - parado / total) if total > 0 else None, '{:.0f}%')}, "
+                  f"frequencia maxima agora {v(max(freqs, default=None), '{:.1f} GHz')}")
+    linhas.append(f"GPU: temperatura {v(gpu.get('temp'), '{:.0f} C')}, ponto mais quente "
+                  f"{v(gpu.get('quente'), '{:.0f} C')}, uso {v(gpu.get('uso'), '{:.0f}%')}, "
+                  f"consumo {v(gpu.get('watts'), '{:.0f} W')}, "
+                  f"frequencia {v(gpu.get('mhz'), '{:.0f} MHz')}")
+    linhas.append(f"Memoria de video: {v(gpu.get('vram'), '{:.1f}')} de "
+                  f"{v(gpu.get('vram_total'), '{:.1f} GB')}")
+    if mem:
+        linhas.append(f"Memoria RAM: {mem['usada']:.1f} de {mem['total']:.1f} GB; "
+                      f"swap {mem['swap']:.1f} de {mem['swap_total']:.1f} GB")
+    ventoinhas = [r for e in glob.glob(SYS + "/class/hwmon/hwmon*/fan*_input") if (r := ler_num(e))]
+    if ventoinhas:
+        linhas.append("Ventoinhas: " + ", ".join(f"{r:.0f} rpm" for r in ventoinhas))
+    disco = shutil.disk_usage(os.path.expanduser("~"))
+    linhas.append(f"Disco (pasta pessoal): {disco.free / 2**30:.0f} GB livres de {disco.total / 2**30:.0f}")
+    for bateria in glob.glob(SYS + "/class/power_supply/BAT*"):
+        linhas.append(f"Bateria: {v(ler_num(bateria + '/capacity'), '{:.0f}%')} "
+                      f"({ler(bateria + '/status') or 'estado desconhecido'})")
+    with trava_sessao:
+        acumulado = resumo_historico(historico)
+    if acumulado:
+        linhas.append("\nNesta sessao:\n" + acumulado)
+    return "\n".join(linhas)
 
 
 def capturar():
@@ -246,6 +546,11 @@ def responder(msg):
     if metodo == "tools/call":
         if params.get("name") == "iniciar_sessao":
             return {"content": [{"type": "text", "text": iniciar_sessao()}]}
+        if params.get("name") == "ver_desempenho":
+            with trava_sessao:
+                if sessao["aberta"]:
+                    sessao["ultimo"] = time.time()
+            return {"content": [{"type": "text", "text": ver_desempenho()}]}
         if params.get("name") == "encerrar_sessao":
             return {"content": [{"type": "text", "text": encerrar_sessao()}]}
         if params.get("name") != "tirar_print":
@@ -314,4 +619,5 @@ class Servidor(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     if len(CHAVE) < 32:
         sys.exit("Defina PRINT_CHAVE com pelo menos 32 caracteres (use o print.sh).")
+    threading.Thread(target=acompanhar, daemon=True).start()
     ThreadingHTTPServer(("127.0.0.1", PORTA), Servidor).serve_forever()
