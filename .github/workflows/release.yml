@@ -1,0 +1,26 @@
+name: Publicar versao
+on:
+  push:
+    branches: [main]
+    paths: [VERSAO]
+permissions:
+  contents: write
+jobs:
+  publicar:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validar, empacotar e publicar
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          versao="$(tr -d '[:space:]' < VERSAO)"
+          [[ "$versao" =~ ^[0-9]+(\.[0-9]+){1,2}$ ]]
+          bash -n print.sh
+          python3 -m py_compile servidor_print.py
+          mkdir -p saida/pc-screen-helper
+          cp servidor_print.py print.sh VERSAO LEIA-ME.md repo.txt saida/pc-screen-helper/
+          (cd saida && zip -r ../pc-screen-helper.zip pc-screen-helper)
+          gh release create "v$versao" pc-screen-helper.zip VERSAO \
+            --target "$GITHUB_SHA" --title "PC Screen Helper $versao" --generate-notes

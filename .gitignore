@@ -1,0 +1,4 @@
+chave.env
+chave.txt
+__pycache__/
+*.zip
