@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PC Screen Helper. Servidor MCP minimo: print da tela, desempenho e resumo de uso (SteamOS e Windows).
+"""PC Screen Helper. Servidor MCP minimo: print da tela, desempenho e resumo de uso (SteamOS, Windows e Mac).
 
 Usa apenas a biblioteca padrao do Python. Escuta so em 127.0.0.1; o acesso
 externo passa pelo tunel e exige a chave no cabecalho Authorization.
@@ -31,8 +31,9 @@ LIMITE_CORPO = 1_000_000
 trava = threading.Lock()
 
 WINDOWS = os.name == "nt"
+MAC = sys.platform == "darwin"
 PASTA = os.path.dirname(os.path.abspath(__file__))
-PASTA_EXEC = (PASTA if WINDOWS else
+PASTA_EXEC = (PASTA if WINDOWS or MAC else
               os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
 MARCA = os.path.join(PASTA_EXEC, "print-da-tela.ativo")  # evita atualizar durante o jogo
 try:
@@ -1052,10 +1053,13 @@ def responder(msg):
     raise LookupError("Metodo nao suportado")
 
 
-if WINDOWS:
+if WINDOWS or MAC:
     sys.path.insert(0, PASTA)  # o Python portatil nao inclui a pasta do script
-    import plataforma_windows as _win
-    globals().update({nome: getattr(_win, nome) for nome in _win.SUBSTITUI})
+    if WINDOWS:
+        import plataforma_windows as _so
+    else:
+        import plataforma_mac as _so
+    globals().update({nome: getattr(_so, nome) for nome in _so.SUBSTITUI})
 
 
 class ServidorHTTP(ThreadingHTTPServer):
@@ -1110,13 +1114,13 @@ class Servidor(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    if WINDOWS:
-        CHAVE = CHAVE or _win.preparar()
+    if WINDOWS or MAC:
+        CHAVE = CHAVE or _so.preparar()
     if len(CHAVE) < 32:
         sys.exit("Defina PRINT_CHAVE com pelo menos 32 caracteres (use o print.sh).")
     servidor = ServidorHTTP(("127.0.0.1", PORTA), Servidor)
-    if WINDOWS:
-        _win.ao_iniciar(MARCA)
+    if WINDOWS or MAC:
+        _so.ao_iniciar(MARCA)
     carregar_limites()
     threading.Thread(target=acompanhar, daemon=True).start()
     servidor.serve_forever()

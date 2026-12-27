@@ -1,7 +1,7 @@
 name: Testar e publicar
 on:
   push:
-    branches: [main, windows]
+    branches: [main, windows, mac]
   workflow_dispatch:
 permissions:
   contents: read
@@ -49,8 +49,14 @@ jobs:
           path: print.jpg
           if-no-files-found: ignore
           retention-days: 3
+  mac:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install pillow && python3 tests/mac_teste.py
   publicar:
-    needs: windows
+    needs: [windows, mac]
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
@@ -66,10 +72,13 @@ jobs:
           [[ "$versao" =~ ^[0-9]+(\.[0-9]+){1,2}$ ]]
           if gh release view "v$versao" >/dev/null 2>&1; then echo "Versao $versao ja publicada."; exit 0; fi
           bash -n print.sh
-          python3 -m py_compile servidor_print.py
-          mkdir -p saida/pc-screen-helper saida/pc-screen-helper-windows
+          bash -n mac/print.sh
+          python3 -m py_compile servidor_print.py mac/plataforma_mac.py
+          rm -rf mac/__pycache__
+          mkdir -p saida/pc-screen-helper saida/pc-screen-helper-windows saida/pc-screen-helper-mac
           cp servidor_print.py print.sh VERSAO LEIA-ME.md repo.txt saida/pc-screen-helper/
           cp windows/* servidor_print.py VERSAO repo.txt saida/pc-screen-helper-windows/
-          (cd saida && zip -r ../pc-screen-helper.zip pc-screen-helper && zip -r ../pc-screen-helper-windows.zip pc-screen-helper-windows)
-          gh release create "v$versao" pc-screen-helper.zip pc-screen-helper-windows.zip VERSAO \
+          cp mac/* servidor_print.py VERSAO repo.txt saida/pc-screen-helper-mac/
+          (cd saida && zip -r ../pc-screen-helper.zip pc-screen-helper && zip -r ../pc-screen-helper-windows.zip pc-screen-helper-windows && zip -r ../pc-screen-helper-mac.zip pc-screen-helper-mac)
+          gh release create "v$versao" pc-screen-helper.zip pc-screen-helper-windows.zip pc-screen-helper-mac.zip VERSAO \
             --target "$GITHUB_SHA" --title "PC Screen Helper $versao" --generate-notes
