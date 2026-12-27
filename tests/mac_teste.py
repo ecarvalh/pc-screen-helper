@@ -1,5 +1,5 @@
 """Simula o macOS (launchd, screencapture, Tailscale...) para testar a versao de Mac em Linux com Pillow."""
-import json, os, plistlib, re, shutil, signal, subprocess, sys, tempfile, time, urllib.error, urllib.request, zipfile
+import json, os, plistlib, re, shutil, signal, site, subprocess, sys, tempfile, time, urllib.error, urllib.request, zipfile
 RAIZ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 T = tempfile.mkdtemp(prefix="psh-mac-"); BIN, CASA, PACOTE = T + "/bin", T + "/casa com espaco", T + "/pc-screen-helper-mac"
 INST = CASA + "/Library/Application Support/PCScreenHelper"; JOGOS = CASA + "/Library/Application Support/Steam/steamapps"
@@ -69,7 +69,7 @@ echo "+-o IOBlockStorageDriver  <class>
 cmd("curl", f'''#!/bin/bash
 for u; do :; done; while [ $# -gt 0 ]; do [ "$1" = -o ] && o="$2"; shift; done; cp "{T}/publicado/$(basename "$u")" "$o" 2>/dev/null || exit 22''')
 for n, v in (("jogo", "1"), ("permitido", "0"), ("n", "0"), ("janelas", "[[7,6000],[4242,900000]]"), ("abertos", ""), ("ts", "")): est(n, v)
-AMB = dict(os.environ, HOME=CASA, PATH=BIN + ":" + os.environ["PATH"], PSH_INTERVALO="1")
+AMB = dict(os.environ, HOME=CASA, PATH=BIN + ":" + os.environ["PATH"], PSH_INTERVALO="1", PYTHONUSERBASE=site.getuserbase())  # o HOME falso esconderia o Pillow
 for f in ("servidor_print.py", "VERSAO", "repo.txt", *("mac/" + x for x in os.listdir(RAIZ + "/mac") if not x.startswith("__"))): shutil.copy(f"{RAIZ}/{f}", PACOTE)
 def sh(*args, falha=False, onde=None):
     r = subprocess.run(["bash", (onde or INST) + "/print.sh", *args], env=AMB, input="\n", capture_output=True, text=True, timeout=120)
